@@ -1,0 +1,46 @@
+# HA Production — Convex backend on a managed, highly-available PostgreSQL cluster
+# (3 nodes + automatic failover + read replica on :5433), Convex files/search indexes
+# on a durable HA shared-storage volume, backend on dedicated CPU + static dashboard.
+# SERIOUS core. The Convex backend stays single-writer (one container); HA is in the
+# database and storage tiers.
+#yamlPreprocessor=on
+# yaml-language-server: $schema=https://api.app-prg1.zerops.io/api/rest/public/settings/import-project-yml-json-schema.json
+
+project:
+  name: convex
+  corePackage: SERIOUS
+  tags:
+    - convex
+    - recipe
+
+services:
+  # Managed PostgreSQL — HA cluster (primary :5432, read replica :5433)
+  - hostname: db
+    type: postgresql:ha@16
+    priority: 10
+
+  # Durable, HA POSIX volume for Convex files + search indexes
+  - hostname: storage
+    type: shared-storage
+    priority: 10
+
+  # Convex backend (PostgreSQL) — dedicated CPU for production
+  - hostname: backend
+    type: ubuntu@24.04
+    buildFromGit: https://github.com/Samyazz/convex-on-zerops
+    zeropsSetup: backendpostgres
+    enableSubdomainAccess: true
+    minContainers: 1
+    maxContainers: 1
+    cpuMode: DEDICATED
+    mount:
+      - storage
+    envSecrets:
+      INSTANCE_SECRET: <@generateRandomString(<64>)|sha256>
+
+  # Convex dashboard (static)
+  - hostname: dashboard
+    type: static
+    buildFromGit: https://github.com/Samyazz/convex-on-zerops
+    zeropsSetup: dashboard
+    enableSubdomainAccess: true

@@ -1,0 +1,180 @@
+# Convex self-hosted backend + dashboard on Zerops — build & run pipeline.
+#
+# One repo, setups selected per service via `zeropsSetup` in each env's import.yaml:
+#   - backendsqlite       : Convex backend, local SQLite           (Stage)
+#   - backendpostgres     : Convex backend, managed PostgreSQL      (Small/HA Production)
+#   - dashboard           : Convex web dashboard, served as static  (all tiers)
+#   - backendmultitenant  : Convex backend, multitenant PostgreSQL  (advanced; see Knowledge base)
+#
+# The Convex backend is the official precompiled Rust binary (glibc) -> Ubuntu runtime, no Docker.
+# Version is pinned on purpose; bump REL in every download URL to upgrade.
+#   REL = precompiled-2026-06-09-b6aaa1a
+#
+# Origin: the backend auto-detects its own public URL from Zerops' `zeropsSubdomain`
+# system env var (set once subdomain access is enabled), so no manual origin step is
+# needed. Override CONVEX_CLOUD_ORIGIN / CONVEX_SITE_ORIGIN for a custom domain.
+#
+# yaml-language-server: $schema=https://api.app-prg1.zerops.io/api/rest/public/settings/zerops-yml-json-schema.json
+
+zerops:
+  # =========================================================================
+  # Convex backend — SQLite (Stage)
+  # =========================================================================
+  - setup: backendsqlite
+    build:
+      os: ubuntu
+      base: ubuntu@24.04
+      prepareCommands:
+        - sudo apt-get update -qq && sudo apt-get install -y -qq curl unzip
+      buildCommands:
+        - curl -fsSL -o convex.zip https://github.com/get-convex/convex-backend/releases/download/precompiled-2026-06-09-b6aaa1a/convex-local-backend-x86_64-unknown-linux-gnu.zip
+        - unzip -q -o convex.zip
+        - chmod +x convex-local-backend
+      deployFiles:
+        - convex-local-backend
+      cache:
+        - convex.zip
+    run:
+      os: ubuntu
+      base: ubuntu@24.04
+      ports:
+        # Convex API (client/websocket). HTTP actions are reachable on the same
+        # public origin under /http (CONVEX_SITE_ORIGIN = <origin>/http), so a
+        # single public port/subdomain is enough.
+        - port: 3210
+          httpSupport: true
+      healthCheck:
+        httpGet:
+          port: 3210
+          path: /version
+      envVariables:
+        INSTANCE_NAME: convex-self-hosted
+        DATA_DIR: /var/www/data
+      initCommands:
+        - mkdir -p "$DATA_DIR/storage"
+      # INSTANCE_SECRET is a generated secret env (see each import.yaml).
+      # Origin auto-resolves to the Zerops subdomain; falls back to localhost.
+      start: >
+        ./convex-local-backend
+        --instance-name "$INSTANCE_NAME"
+        --instance-secret "$INSTANCE_SECRET"
+        --port 3210 --site-proxy-port 3211
+        --convex-origin "${CONVEX_CLOUD_ORIGIN:-${zeropsSubdomain:-http://localhost:3210}}"
+        --convex-site "${CONVEX_SITE_ORIGIN:-${zeropsSubdomain:-http://localhost:3210}/http}"
+        --local-storage "$DATA_DIR/storage"
+        --disable-beacon
+        "$DATA_DIR/convex.sqlite3"
+
+  # =========================================================================
+  # Convex backend — managed PostgreSQL + shared-storage for files (Small/HA Production)
+  # =========================================================================
+  - setup: backendpostgres
+    build:
+      os: ubuntu
+      base: ubuntu@24.04
+      prepareCommands:
+        - sudo apt-get update -qq && sudo apt-get install -y -qq curl unzip
+      buildCommands:
+        - curl -fsSL -o convex.zip https://github.com/get-convex/convex-backend/releases/download/precompiled-2026-06-09-b6aaa1a/convex-local-backend-x86_64-unknown-linux-gnu.zip
+        - unzip -q -o convex.zip
+        - chmod +x convex-local-backend
+      deployFiles:
+        - convex-local-backend
+      cache:
+        - convex.zip
+    run:
+      os: ubuntu
+      base: ubuntu@24.04
+      ports:
+        - port: 3210
+          httpSupport: true
+      healthCheck:
+        httpGet:
+          port: 3210
+          path: /version
+      envVariables:
+        # INSTANCE_NAME = db so Convex's derived DB name matches Zerops' default
+        # database ("db"); no extra CREATE DATABASE needed.
+        INSTANCE_NAME: db
+        # Cross-service references (db = PostgreSQL service, storage = shared storage).
+        PG_HOST: ${db_hostname}
+        PG_USER: ${db_user}
+        PG_PASS: ${db_password}
+        FILES_DIR: /mnt/storage/files
+      initCommands:
+        - mkdir -p "$FILES_DIR"
+      # Convex wants the server URL WITHOUT db name. Zerops' internal Postgres
+      # ports (5432/5433) are plaintext, so connect with sslmode=disable; the
+      # private network is the security boundary. --do-not-require-ssl keeps
+      # Convex from re-appending sslmode=require. Files/search indexes live on
+      # the durable, HA shared-storage mount at /mnt/storage.
+      start: >
+        ./convex-local-backend
+        --instance-name "$INSTANCE_NAME"
+        --instance-secret "$INSTANCE_SECRET"
+        --port 3210 --site-proxy-port 3211
+        --convex-origin "${CONVEX_CLOUD_ORIGIN:-${zeropsSubdomain:-http://localhost:3210}}"
+        --convex-site "${CONVEX_SITE_ORIGIN:-${zeropsSubdomain:-http://localhost:3210}/http}"
+        --db postgres-v5
+        --do-not-require-ssl
+        --local-storage "$FILES_DIR"
+        --disable-beacon
+        "postgresql://$PG_USER:$PG_PASS@$PG_HOST:5432?sslmode=disable"
+
+  # =========================================================================
+  # Convex dashboard — prebuilt static export (Next.js), served by nginx/static
+  # =========================================================================
+  - setup: dashboard
+    build:
+      os: ubuntu
+      base: ubuntu@24.04
+      prepareCommands:
+        - sudo apt-get update -qq && sudo apt-get install -y -qq curl unzip
+      buildCommands:
+        # Keep the archive in /tmp so it is not part of deployFiles.
+        - curl -fsSL -o /tmp/dashboard.zip https://github.com/get-convex/convex-backend/releases/download/precompiled-2026-06-09-b6aaa1a/dashboard.zip
+        - unzip -q -o /tmp/dashboard.zip -d .
+      deployFiles: ./
+    run:
+      os: alpine
+      base: static
+
+  # =========================================================================
+  # Convex backend — MULTITENANT PostgreSQL: many tenants share ONE database,
+  # partitioned by an instance_name column. Still one backend process per
+  # tenant; set a distinct TENANT_NAME (the tenant key) + INSTANCE_SECRET per
+  # service via env. The DB name stays in the URL path (unlike single-tenant).
+  # Advanced — not used by the three standard tiers; see the Knowledge base.
+  # =========================================================================
+  - setup: backendmultitenant
+    extends: backendpostgres
+    run:
+      os: ubuntu
+      base: ubuntu@24.04
+      ports:
+        - port: 3210
+          httpSupport: true
+      healthCheck:
+        httpGet:
+          port: 3210
+          path: /version
+      envVariables:
+        PG_HOST: ${db_hostname}
+        PG_USER: ${db_user}
+        PG_PASS: ${db_password}
+        PG_DB: db
+        FILES_DIR: /var/www/data
+      initCommands:
+        - mkdir -p "$FILES_DIR"
+      start: >
+        ./convex-local-backend
+        --instance-name "$TENANT_NAME"
+        --instance-secret "$INSTANCE_SECRET"
+        --port 3210 --site-proxy-port 3211
+        --convex-origin "${CONVEX_CLOUD_ORIGIN:-${zeropsSubdomain:-http://localhost:3210}}"
+        --convex-site "${CONVEX_SITE_ORIGIN:-${zeropsSubdomain:-http://localhost:3210}/http}"
+        --db postgres-v5-multitenant
+        --do-not-require-ssl
+        --local-storage "$FILES_DIR"
+        --disable-beacon
+        "postgresql://$PG_USER:$PG_PASS@$PG_HOST:5432/$PG_DB?sslmode=disable"

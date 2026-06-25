@@ -1,0 +1,34 @@
+# Stage — Convex backend on local SQLite + static dashboard.
+# Single LIGHT container, no separate database. Cheapest tier; data is disposable
+# (survives restarts, reset by a full rebuild).
+#yamlPreprocessor=on
+# yaml-language-server: $schema=https://api.app-prg1.zerops.io/api/rest/public/settings/import-project-yml-json-schema.json
+
+project:
+  name: convex
+  corePackage: LIGHT
+  tags:
+    - convex
+    - recipe
+
+services:
+  # Convex backend (SQLite)
+  - hostname: backend
+    type: ubuntu@24.04
+    buildFromGit: https://github.com/Samyazz/convex-on-zerops
+    zeropsSetup: backendsqlite
+    enableSubdomainAccess: true
+    # Convex is single-writer: keep exactly one container.
+    minContainers: 1
+    maxContainers: 1
+    envSecrets:
+      # 64-hex root secret (sha256 always emits 64 hex chars = 32 bytes, exactly
+      # what Convex requires). Anyone with it can mint admin keys — keep it safe.
+      INSTANCE_SECRET: <@generateRandomString(<64>)|sha256>
+
+  # Convex dashboard (static)
+  - hostname: dashboard
+    type: static
+    buildFromGit: https://github.com/Samyazz/convex-on-zerops
+    zeropsSetup: dashboard
+    enableSubdomainAccess: true
