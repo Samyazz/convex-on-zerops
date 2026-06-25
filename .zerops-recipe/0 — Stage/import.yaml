@@ -1,7 +1,7 @@
+#yamlPreprocessor=on
 # Stage — Convex backend on local SQLite + static dashboard.
 # Single LIGHT container, no separate database. Cheapest tier; data is disposable
 # (survives restarts, reset by a full rebuild).
-#yamlPreprocessor=on
 # yaml-language-server: $schema=https://api.app-prg1.zerops.io/api/rest/public/settings/import-project-yml-json-schema.json
 
 project:
